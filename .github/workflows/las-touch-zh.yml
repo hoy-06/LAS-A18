@@ -69,7 +69,7 @@ jobs:
           shasum -a 256 "$app/Frameworks/Python.framework/Python" > ../out/python-sha256.txt
           cd ../out
           test "$( /usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' ios-entitlements.plist )" = true
-          lipo -verify_arch arm64 lasrecomp
+          lipo lasrecomp -verify_arch arm64
           otool -L lasrecomp > linked-libraries.txt
           shasum -a 256 lasrecomp ios-entitlements.plist > SHA256SUMS
       - name: Save diagnostic log
