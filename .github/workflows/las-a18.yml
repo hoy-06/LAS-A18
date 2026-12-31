@@ -1,0 +1,64 @@
+name: LAS 0.6.4 adaptive pacing test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: peiikai/LASRecomp
+          ref: fe4379481085f020b54e30228f308d8fbeb31291
+          persist-credentials: false
+      - name: Apply the tested timing change
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("runtime/nvn/pace.c")
+          s = p.read_text()
+          for old, new in [
+              ("static uint64_t back_at;", "static uint64_t held_since; static int stable_gpu, changes; static uint64_t back_at;"),
+              ("pace_slow = true, calm", "held_since = now; changes = 0; pace_slow = true, calm"),
+              ("if (sc != scene) clear =", "if (sc != scene) changes++, clear ="),
+              ("if (clear >= clear_n ||", """stable_gpu = clear && gpu_avg >= 0 && gpu_avg < 11.5 ? stable_gpu + 1 : 0;
+                  if (changes <= 2 && late_hold && backoff == 1 && stable_gpu >= 30 && clear >= 45 &&
+                      now - held_since >= 5000000000ull && (!back_at || now - back_at >= 30000000000ull))
+                      clear_n = 45;
+                  if (clear >= clear_n ||""")
+          ]:
+              if s.count(old) != 1:
+                  raise SystemExit("Unexpected source: " + old)
+              s = s.replace(old, new)
+          p.write_text(s)
+          PY
+          git diff --check
+          git diff -- runtime/nvn/pace.c
+      - run: brew install ninja python@3.13
+      - run: python3 tools/test_pace.py
+      - run: make deps-ios
+      - name: Prepare toolchain
+        run: |
+          tools/fetch_zig.sh
+          for t in aarch64-macos x86_64-linux aarch64-linux x86_64-windows aarch64-windows; do
+            LLD_TARGET=$t tools/fetch_lld.sh
+          done
+      - name: Build and verify kit
+        run: |
+          make -j"$(sysctl -n hw.ncpu)" ios-kit
+          cd build/dist
+          kit=$(ls *-iOS.laskit)
+          unzip -tq "$kit"
+          test "$(unzip -p "$kit" version.txt)" = v0.6.4
+          if unzip -Z1 "$kit" | grep -E 'LASGame\.framework|/(romfs|exefs)/' > /dev/null; then exit 1; fi
+          shasum -a 256 "$kit" > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LAS-A18-test-kit
+          path: |
+            build/dist/*-iOS.laskit
+            build/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
