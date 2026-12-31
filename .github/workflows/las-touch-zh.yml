@@ -62,11 +62,12 @@ jobs:
           make deps-ios
           make -j"$(sysctl -n hw.ncpu)" ios-skeleton
           app="build/ios-skeleton/LAS Recomp.app"
+          codesign --verify --strict --verbose=2 "$app/lasrecomp"
+          codesign -d --entitlements :- "$app/lasrecomp" > ../out/ios-entitlements.plist
           cp "$app/lasrecomp" ../out/
+          cmp "$app/lasrecomp" ../out/lasrecomp
           shasum -a 256 "$app/Frameworks/Python.framework/Python" > ../out/python-sha256.txt
           cd ../out
-          codesign --verify --strict lasrecomp
-          codesign -d --entitlements :- lasrecomp > ios-entitlements.plist
           test "$( /usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' ios-entitlements.plist )" = true
           lipo -verify_arch arm64 lasrecomp
           otool -L lasrecomp > linked-libraries.txt
