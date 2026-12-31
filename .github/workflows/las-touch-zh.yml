@@ -1,0 +1,83 @@
+name: LAS 0.6.4 touch zh-Hans
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 195
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYV: '3.13'
+      SRC: fe4379481085f020b54e30228f308d8fbeb31291
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: peiikai/LASRecomp
+          ref: ${{ env.SRC }}
+          path: src
+          persist-credentials: false
+      - name: Verify and apply translations
+        run: |
+          mkdir out
+          exec > >(tee out/build.log) 2>&1
+          set -x
+          cd src
+          test "$(git rev-parse HEAD)" = "$SRC"
+          tr -d '\r' < ../touch-controls-zh-Hans.patch > ../touch.diff
+          git apply --check ../touch.diff
+          git apply ../touch.diff
+          git diff --check
+          shasum -a 256 runtime/ui/{mobile/touch_controls.mm,lang/zh-Hans.inc} | tee ../out/sources.txt
+          grep -q '^c89dad972aefdcd5f87f381bd8f1e0294eececdb01ad5384ecec9f003e9fb940 ' ../out/sources.txt
+          grep -q '^cb6835495e885798ef93d26398a39a3dec6e36620b6326ba0270bd082e76177f ' ../out/sources.txt
+          echo "SDK=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
+      - uses: actions/cache@v4
+        id: deps
+        with:
+          path: src/build/deps-ios
+          key: ios-${{ runner.arch }}-${{ env.SDK }}-${{ env.SRC }}-py313-b16
+      - name: Build and verify
+        timeout-minutes: ${{ steps.deps.outputs.cache-hit == 'true' && 120 || 180 }}
+        run: |
+          set -eo pipefail
+          exec > >(tee -a out/build.log) 2>&1
+          set -x
+          cd src
+          xcodebuild -version
+          brew install cmake ninja python@3.13
+          cmake --version
+          export HOSTPY="$(brew --prefix python@3.13)/bin/python3.13"
+          make deps-ios
+          make -j"$(sysctl -n hw.ncpu)" ios-skeleton
+          app="build/ios-skeleton/LAS Recomp.app"
+          cp "$app/lasrecomp" ../out/
+          shasum -a 256 "$app/Frameworks/Python.framework/Python" > ../out/python-sha256.txt
+          cd ../out
+          codesign --verify --strict lasrecomp
+          codesign -d --entitlements :- lasrecomp > ios-entitlements.plist
+          test "$( /usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' ios-entitlements.plist )" = true
+          lipo -verify_arch arm64 lasrecomp
+          otool -L lasrecomp > linked-libraries.txt
+          shasum -a 256 lasrecomp ios-entitlements.plist > SHA256SUMS
+      - name: Save diagnostic log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: las-touch-zh-log
+          path: out/build.log
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: las-touch-zh
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
