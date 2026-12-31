@@ -51,9 +51,14 @@ jobs:
           set -x
           cd src
           xcodebuild -version
-          brew install cmake ninja python@3.13
           cmake --version
-          export HOSTPY="$(brew --prefix python@3.13)/bin/python3.13"
+          ninja --version
+          HOSTPY="$(command -v python3.13 || true)"
+          if [[ ! -x "$HOSTPY" ]]; then
+            HOSTPY="$(brew --prefix python@3.13)/bin/python3.13"
+          fi
+          export HOSTPY
+          "$HOSTPY" -c 'import sys, venv; print(sys.version); assert sys.version_info[:2] == (3, 13)'
           make deps-ios
           make -j"$(sysctl -n hw.ncpu)" ios-skeleton
           app="build/ios-skeleton/LAS Recomp.app"
