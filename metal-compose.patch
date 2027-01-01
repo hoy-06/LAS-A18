@@ -1,0 +1,63 @@
+--- a/runtime/nvn/metal.m
++++ b/runtime/nvn/metal.m
+@@ -1364,7 +1364,6 @@
+     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+     rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+-    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+     double dw = dst.width, dh = dst.height;
+     extern uint64_t renderer_gpu_busy(id<MTLCommandBuffer> done, bool win);
+     extern uint64_t g_gpu_interp_ns;
+@@ -1414,40 +1413,30 @@
+     double vx = pl_vx, vy = pl_vy, vw = pl_vw, vh = pl_vh;
+     float crop[4];
+     memcpy(crop, pl_crop, sizeof crop);
+-    if (b && b->tex) {
+-        id<MTLTexture> src = raw_view(b->tex);
++    const bool has_image = b && b->tex;
++    id<MTLTexture> src = nil;
++    if (has_image) {
++        src = raw_view(b->tex);
+         // Dynamic: the image occupies the top-left part of the texture (its contents' scale over the allocation's)
+         extern void renderer_texture_fraction(NvnTexture *t, float *fx, float *fy);
+         float fx, fy;
+         renderer_texture_fraction(t, &fx, &fy);
+         g_shot_frac[0] = fx; g_shot_frac[1] = fy;
+         // SMAA (Video tab "Anti-aliasing"): first, at the game image's size (MetalFX then upscales its result)
+-        if (g_settings.antialias == AA_SMAA) {
+-            [enc endEncoding];
+-            src = smaa_encode(cb, src, fx, fy);
+-            MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];
+-            rp2.colorAttachments[0].texture = dst;
+-            rp2.colorAttachments[0].loadAction = MTLLoadActionLoad;
+-            rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
+-            enc = [cb renderCommandEncoderWithDescriptor:rp2];
+-        }
+-        // MetalFX (Video tab "Upscaler"): when the game image is smaller than its place in the window, Apple's
+-        // spatial upscaler brings it to the window's size first (the whole image, so the interior crop below
+-        // still applies); the present pass then samples it about 1:1. Its own pass: the window image's pass is
+-        // ended and resumed (load) around it.
++        if (g_settings.antialias == AA_SMAA) src = smaa_encode(cb, src, fx, fy);
++        // MetalFX scales the whole image before the interior crop.
+         id<MTLTexture> up = metalfx_upscale(cb, src, fx, fy, vw / crop[2], vh / crop[3]);
+         if (up) {
+-            [enc endEncoding];
+-            up = metalfx_encode(cb, src, fx, fy);  // (the scaler maps the content part to its whole output)
+-            MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];
+-            rp2.colorAttachments[0].texture = dst;
+-            rp2.colorAttachments[0].loadAction = MTLLoadActionLoad;
+-            rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
+-            enc = [cb renderCommandEncoderWithDescriptor:rp2];
++            up = metalfx_encode(cb, src, fx, fy);
+             src = up;
+         }
+         memcpy(g_shot_crop, crop, sizeof crop);  // (shots of the game image: the presented crop, of the content part)
+         if (!up) { crop[0] *= fx; crop[1] *= fy; crop[2] *= fx; crop[3] *= fy; }  // (sampled directly: the content part)
++    }
++    // SMAA and MetalFX use their own textures. Clear dst once, just before the draw,
++    // including empty frames and any borders outside the game viewport.
++    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
++    if (has_image) {
+         float flip = renderer_origin_lower_left() ? 1.0f : 0.0f;
+         [enc setViewport:(MTLViewport){vx, vy, vw, vh, 0, 1}];
+         [enc setRenderPipelineState:present_pipe];

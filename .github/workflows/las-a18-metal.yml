@@ -1,0 +1,108 @@
+name: LAS 0.6.4 iOS Metal compose + zh-Hans v2
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/las-a18-metal.yml']
+permissions:
+  contents: read
+jobs:
+  ios:
+    # Only the initial fast-forward starts a push build. Subsequent runs are manual.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.before == 'c51f5dd837203b5907c837b42a7267d0d83ebb2e' }}
+    runs-on: macos-26-intel
+    timeout-minutes: 195
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYV: '3.13'
+      SRC: fe4379481085f020b54e30228f308d8fbeb31291
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: peiikai/LASRecomp
+          ref: ${{ env.SRC }}
+          path: src
+          persist-credentials: false
+      - name: Verify both patches and all six source files
+        run: |
+          set -eo pipefail
+          mkdir out
+          exec > >(tee out/build.log) 2>&1
+          set -x
+          cd src
+          test "$(git rev-parse HEAD)" = "$SRC"
+          echo '3f3129ad42dbb932420b21921c22dc79a1d4fe5d969f1652be447284c12818bc  ../touch-zh-Hans-v2.patch' | shasum -a 256 -c -
+          tr -d '\r' < ../touch-zh-Hans-v2.patch > ../touch.diff
+          git apply --check ../touch.diff
+          git apply ../touch.diff
+          echo 'e084c6d9ceaebd383924d5d92fc93b794de6de82431be0205d13304f3eac2cdf  ../metal-compose.patch' | shasum -a 256 -c -
+          echo '31f0012041a22282282c3e369f4877343c1561260a7329782fd8c663093dbe8d  runtime/nvn/metal.m' | shasum -a 256 -c -
+          git apply --check ../metal-compose.patch
+          git apply ../metal-compose.patch
+          git diff --check
+          test "$(git diff --name-only | wc -l)" -eq 4
+          git diff --exit-code -- runtime/nvn/pace.c runtime/nvn/output_scale.c
+          shasum -a 256 runtime/ui/{mobile/touch_controls.mm,controls_ui.mm,lang/zh-Hans.inc} | tee ../out/sources.txt
+          grep -q '^c89dad972aefdcd5f87f381bd8f1e0294eececdb01ad5384ecec9f003e9fb940 ' ../out/sources.txt
+          grep -q '^7f0fd0928bd3347835a964ad3316cba8e2ba4f77ebc1b889d22a223ea8ad3ca6 ' ../out/sources.txt
+          grep -q '^c155a97901afc42a5046d7db18631813b14218dfac46bacd0df80507a74b46be ' ../out/sources.txt
+          shasum -a 256 runtime/nvn/{metal.m,pace.c,output_scale.c} | tee -a ../out/sources.txt
+          grep -Fxq '274246e911d4dc5489d36aba229e98343f4a0f1411c6e2204b45a2386384e10d  runtime/nvn/metal.m' ../out/sources.txt
+          grep -Fxq 'ea433c69d789500a1b451c09b951ffc9ce4229213bc989183db80d1adc1447e5  runtime/nvn/pace.c' ../out/sources.txt
+          grep -Fxq '96aee04542c42d49da9fe02be8ec5b08f72cc62b2b903aa02db90bbbad8e7190  runtime/nvn/output_scale.c' ../out/sources.txt
+          echo "SDK=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: deps
+        with:
+          path: src/build/deps-ios
+          key: ios-${{ runner.arch }}-${{ env.SDK }}-${{ env.SRC }}-py313-b16
+      - name: Build and verify
+        timeout-minutes: ${{ steps.deps.outputs.cache-hit == 'true' && 120 || 180 }}
+        run: |
+          set -eo pipefail
+          exec > >(tee -a out/build.log) 2>&1
+          set -x
+          cd src
+          xcodebuild -version
+          cmake --version
+          ninja --version
+          HOSTPY="$(command -v python3.13 || true)"
+          if [[ ! -x "$HOSTPY" ]]; then
+            HOSTPY="$(brew --prefix python@3.13)/bin/python3.13"
+          fi
+          export HOSTPY
+          "$HOSTPY" -c 'import sys, venv; print(sys.version); assert sys.version_info[:2] == (3, 13)'
+          make deps-ios
+          make -j"$(sysctl -n hw.ncpu)" ios-skeleton
+          app="build/ios-skeleton/LAS Recomp.app"
+          codesign --verify --strict --verbose=2 "$app/lasrecomp"
+          codesign -d --entitlements :- "$app/lasrecomp" > ../out/ios-entitlements.plist
+          cp "$app/lasrecomp" ../out/
+          cmp "$app/lasrecomp" ../out/lasrecomp
+          shasum -a 256 "$app/Frameworks/Python.framework/Python" > ../out/python-sha256.txt
+          grep -q '^cf9963745edd796e4ec3c1587d3cd839621641bdfeb821ae39750eda94a6c32a ' ../out/python-sha256.txt
+          cd ../out
+          test "$( /usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' ios-entitlements.plist )" = true
+          lipo lasrecomp -verify_arch arm64
+          otool -L lasrecomp > linked-libraries.txt
+          shasum -a 256 lasrecomp ios-entitlements.plist linked-libraries.txt python-sha256.txt sources.txt > SHA256SUMS
+      - name: Save diagnostic log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: las-a18-metal-log
+          path: out/build.log
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: success()
+        with:
+          name: las-a18-metal
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
