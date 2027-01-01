@@ -30,13 +30,15 @@ jobs:
           set -x
           cd src
           test "$(git rev-parse HEAD)" = "$SRC"
-          tr -d '\r' < ../touch-controls-zh-Hans.patch > ../touch.diff
+          echo '3f3129ad42dbb932420b21921c22dc79a1d4fe5d969f1652be447284c12818bc  ../touch-zh-Hans-v2.patch' | shasum -a 256 -c -
+          tr -d '\r' < ../touch-zh-Hans-v2.patch > ../touch.diff
           git apply --check ../touch.diff
           git apply ../touch.diff
           git diff --check
-          shasum -a 256 runtime/ui/{mobile/touch_controls.mm,lang/zh-Hans.inc} | tee ../out/sources.txt
+          shasum -a 256 runtime/ui/{mobile/touch_controls.mm,controls_ui.mm,lang/zh-Hans.inc} | tee ../out/sources.txt
           grep -q '^c89dad972aefdcd5f87f381bd8f1e0294eececdb01ad5384ecec9f003e9fb940 ' ../out/sources.txt
-          grep -q '^cb6835495e885798ef93d26398a39a3dec6e36620b6326ba0270bd082e76177f ' ../out/sources.txt
+          grep -q '^7f0fd0928bd3347835a964ad3316cba8e2ba4f77ebc1b889d22a223ea8ad3ca6 ' ../out/sources.txt
+          grep -q '^c155a97901afc42a5046d7db18631813b14218dfac46bacd0df80507a74b46be ' ../out/sources.txt
           echo "SDK=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
       - uses: actions/cache@v4
         id: deps

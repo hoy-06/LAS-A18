@@ -1,0 +1,108 @@
+--- a/runtime/ui/mobile/touch_controls.mm
++++ b/runtime/ui/mobile/touch_controls.mm
+@@ -31,6 +31,7 @@
+ 
+ #include "imgui.h"
+ #include "../plastic.h"
++#include "../i18n.h"
+ #include "../../game_addresses.h"
+ 
+ extern "C" {
+@@ -597,8 +598,8 @@
+ }
+ 
+ static const char *hint(int ctx, int i) {
+-    if (ctx == X_ITEMS) return i == C_X || i == C_Y ? "Equip" : i == C_B ? "Back" : NULL;
+-    if (ctx == X_MAP) return i == C_B ? "Back" : NULL;
++    if (ctx == X_ITEMS) return i == C_X || i == C_Y ? L("Equip") : i == C_B ? L("Back") : NULL;
++    if (ctx == X_MAP) return i == C_B ? L("Back") : NULL;
+     return NULL;
+ }
+ 
+@@ -813,7 +814,7 @@
+             ImVec2 p0(c.x - c.r * 2.2f, c.y - c.r * 1.2f), p1(c.x + c.r * 2.2f, c.y + c.r * 1.2f);
+             dl->AddRectFilled(p0, p1, col(40 + (on ? 60 : 0), 178, 160, (on ? 0.85f : 0.6f) * fa), c.r * 1.2f);
+             dl->AddRect(p0, p1, sel ? col(236, 194, 84, 1) : col(200, 255, 240, 0.9f * fa), c.r * 1.2f, 0, 2.6f * th);
+-            label_text(dl, font, c.r * 0.85f, p, "Start", col(255, 255, 255, fmaxf(fa, 0.8f)), true);
++            label_text(dl, font, c.r * 0.85f, p, L("Start"), col(255, 255, 255, fmaxf(fa, 0.8f)), true);
+             continue;
+         }
+         bool disc = slot_disc(dl, p, r, on, fa, th, sel);
+@@ -858,7 +859,7 @@
+     }
+     int ts = ctx == X_TITLE && !g_editing ? title_screen() : 0;
+     if (ts == 1 || (ts == 2 && !g_file_picked)) {  // what a tap does (past the file select: the game's own)
+-        const char *t = ts == 2 ? "Tap a file to play" : "Tap to start";
++        const char *t = L(ts == 2 ? "Tap a file to play" : "Tap to start");
+         // (the title screen: on its "Press L + R")
+         float ty = ts == 2 ? h - 40 * tt : h * 0.735f;
+         // the menus' own framed panel, solid (over the title's "Press L + R": a tap does that here), the words fading gently
+@@ -898,7 +899,7 @@
+                               gold ? col(244, 212, 130, 1) : col(134, 102, 77, 1), rr, ImDrawFlags_RoundCornersTop);  // (lit from above)
+             dl->AddRect(p0, p1, gold ? col(255, 238, 178, 1) : edge, rr, 0, 3 * th);
+         };
+-        const char *tip = "Drag the controls to move them. Tap one to resize it.";
++        const char *tip = L("Drag the controls to move them. Tap one to resize it.");
+         float hs = 30 * tt;
+         ImVec2 hz = menu_font->CalcTextSizeA(hs, 1e9f, 0, tip);
+         float hy = h * 0.115f, hh = hs * 1.5f, hw = hz.x + hs * 1.6f;
+@@ -907,7 +908,7 @@
+         dl->AddText(menu_font, hs, ImVec2((w - hz.x) * 0.5f, hy - hz.y * 0.5f), cream, tip);
+         float bh = 56 * tt, gap = 16 * tt, fs = 32 * tt, minw = 150 * tt, tot = 0;
+         for (int i = 0; i < 3; i++) {
+-            g_bar_w[i] = fmaxf(menu_font->CalcTextSizeA(fs, 1e9f, 0, kEditBar[i]).x + 44 * tt, minw);
++            g_bar_w[i] = fmaxf(menu_font->CalcTextSizeA(fs, 1e9f, 0, L(kEditBar[i])).x + 44 * tt, minw);
+             tot += g_bar_w[i] + (i ? gap : 0);
+         }
+         float x = (w - tot) * 0.5f;
+@@ -915,8 +916,8 @@
+         for (int i = 0; i < 3; i++) {
+             g_bar_x[i] = x;
+             pill(ImVec2(x, g_bar_y), ImVec2(x + g_bar_w[i], g_bar_y + bh), i == 2);
+-            ImVec2 tz = menu_font->CalcTextSizeA(fs, 1e9f, 0, kEditBar[i]);
+-            dl->AddText(menu_font, fs, ImVec2(x + (g_bar_w[i] - tz.x) * 0.5f, g_bar_y + (bh - tz.y) * 0.5f), i == 2 ? ink : cream, kEditBar[i]);
++            ImVec2 tz = menu_font->CalcTextSizeA(fs, 1e9f, 0, L(kEditBar[i]));
++            dl->AddText(menu_font, fs, ImVec2(x + (g_bar_w[i] - tz.x) * 0.5f, g_bar_y + (bh - tz.y) * 0.5f), i == 2 ? ink : cream, L(kEditBar[i]));
+             x += g_bar_w[i] + gap;
+         }
+         if (g_sel >= 0) {  // - and +: side by side above the control (below it when there's no room), on the screen
+--- a/runtime/ui/controls_ui.mm
++++ b/runtime/ui/controls_ui.mm
+@@ -467,7 +467,7 @@
+     }
+     opt_section("Layout");
+     {
+-        static const char *const move[] = {"Stick", "D-pad"};
++        static const char *const move[] = {"Thumbstick", "D-pad"};
+         int v = g_settings.touch_dpad ? 1 : 0;
+         if (row("Movement", &v, move, 2, 0, "Stick: any direction. D-pad: eight directions.", true)) g_settings.touch_dpad = v != 0;
+         bool f = !g_settings.touch_stick_fixed;
+--- a/runtime/ui/lang/zh-Hans.inc
++++ b/runtime/ui/lang/zh-Hans.inc
+@@ -2158,3 +2158,26 @@
+ {"This seed picked your look. Commit to it!", "你的外观由这个种子决定。就这样吧！"},
+ {"shared", "共用"},
+ {"Marin is an item in the pool, and the desert is blocked without her.", "玛林是道具池中的道具，没有她就进不了沙漠。"},
++{"Start", "开始"},
++{"Equip", "装备"},
++{"Tap a file to play", "轻点存档开始游戏"},
++{"Tap to start", "轻点开始"},
++{"Drag the controls to move them. Tap one to resize it.", "拖动按键调整位置，轻点调整大小。"},
++{"Auto (no controller)", "自动（未连接手柄时）"},
++{"Always", "始终显示"},
++{"Show", "显示方式"},
++{"On-screen buttons for the touch screen. The middle button at the top opens this menu.", "设置何时显示触屏按键。轻点顶部中央按钮打开此菜单。"},
++{"Hide X/Y item HUD", "隐藏原版 X/Y 道具图标"},
++{"Hides the game's own X / Y items while the on-screen buttons are shown.", "显示触屏按键时，隐藏游戏原有的 X/Y 道具图标。"},
++{"Size", "按键大小"},
++{"The on-screen buttons' size.", "调整触屏按键的大小。"},
++{"Opacity", "不透明度"},
++{"How see-through the on-screen buttons are.", "调整触屏按键的透明程度。"},
++{"Thumbstick", "摇杆"},
++{"Stick: any direction. D-pad: eight directions.", "摇杆可向任意方向移动，十字键仅支持八个方向。"},
++{"Bombs carried.", "持有的炸弹数量。"},
++{"Arrows carried.", "持有的箭矢数量。"},
++{"Magic Powder carried.", "持有的魔法粉数量。"},
++{"Link's sword. Level 2 is the Noble Sword from the Seashell Mansion.", "林克的剑。二级剑是贝壳馆的高级剑。"},
++{"Link's shield. The Mirror Shield blocks beams and fire.", "林克的盾。镜盾可以抵挡光束和火焰。"},
++{"Lifts pots and rocks. Level 2 lifts the heavy ones.", "可以举起罐子和石块。升至二级后还能举起重物。"},
