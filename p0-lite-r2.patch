@@ -1,0 +1,385 @@
+--- a/runtime/nvn/metal.m
++++ b/runtime/nvn/metal.m
+@@ -1439,11 +1439,18 @@
+ // the way out: iOS ends backgrounded apps without exit(), so the exit handlers never run.
+ // (SDL 3 never queues these events: they reach an event watcher only, on the main thread as UIKit posts them)
+ static atomic_bool g_background;
++#if LAS_A18_LITE
++static atomic_bool lite_enabled, lite_interrupted, lite_seen_commit;
++static atomic_int lite_heat;
++#endif
+ extern void audio_set_background(bool bg);  // runtime/services/audio.c
+ static bool SDLCALL background_watch(void *ud, SDL_Event *e) {
+     (void)ud;
+     if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND || e->type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+         if (!atomic_exchange(&g_background, true)) {
++#if LAS_A18_LITE
++            atomic_store(&lite_interrupted,true);
++#endif
+             LOG("[metal] in the background: game paused\n");
+             audio_set_background(true);
+             input_rumble_stop();
+@@ -1738,6 +1745,10 @@
+         if (deadline) [cb presentDrawable:drawable atTime:CACurrentMediaTime() + 1.0 / 60.0];
+         else [cb presentDrawable:drawable];
+         [cb commit];
++#if LAS_A18_LITE && TARGET_OS_IPHONE
++        if (atomic_load_explicit(&lite_enabled,memory_order_relaxed) && !direct_repeat && !rq_present_is_repeat())
++            atomic_store_explicit(&lite_seen_commit,true,memory_order_relaxed);
++#endif
+         if (shot_tex) {
+             [cb waitUntilCompleted];
+             // LARECOMP_SHOT_PATH: where (parallel test runs each write their own; default build/window.png)
+@@ -2691,6 +2702,9 @@
+ }
+ static void thermal_note(void) {
+     g_thermal = (int)NSProcessInfo.processInfo.thermalState;
++#if LAS_A18_LITE && TARGET_OS_IPHONE
++    atomic_store(&lite_heat,g_thermal);
++#endif
+     LOG("[thermal] %s\n", thermal_name(g_thermal));
+     output_scale_thermal(g_thermal);  // (Dynamic's heat rules: NSProcessInfoThermalStateNominal .. Critical are 0 .. 3)
+ }
+@@ -2700,6 +2714,9 @@
+                                                 usingBlock:^(NSNotification *n) { (void)n; thermal_note(); }];
+ }
+ 
++#if LAS_A18_LITE && TARGET_OS_IPHONE
++#include "a18_lite.inc"
++#endif
+ int ui_run(void) {
+     // The emulated vsync/timer threads need precise sleeps; App Nap timer coalescing
+     // otherwise stretches 16ms sleeps to ~100ms whenever the window isn't frontmost.
+@@ -2709,10 +2726,16 @@
+             beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical
+                               reason:@"Game emulation"];
+         thermal_watch();
++#if LAS_A18_LITE && TARGET_OS_IPHONE
++        lite_boot();
++#endif
+     }
+     ui_window_init();
+     atomic_store(&ui_ready, true);
+     for (;;) {
++#if LAS_A18_LITE && TARGET_OS_IPHONE
++        if (rt_reboot_requested()) atomic_store(&lite_interrupted,true);
++#endif
+         if (rt_reboot_requested()) return rt_reboot_requested();  // (runtime/main.c tears the game down)
+ #if TARGET_OS_IPHONE
+         quick_action_in_game();
+--- a/runtime/nvn/pace.c
++++ b/runtime/nvn/pace.c
+@@ -413,6 +413,10 @@
+     static uint64_t last_tcpu, last_rcpu;
+     extern uint64_t rq_render_cpu_ns(void);  // rqueue.c: the render thread's CPU time so far (0: no render thread)
+     uint64_t now = plat_now_ns(), w = g_blocked_ns, tcpu = plat_thread_cpu_ns(), rcpu = rq_render_cpu_ns();
++#if LAS_A18_LITE && !defined(PACE_TEST)
++    extern void las_lite_tick(uint64_t,uint64_t,uint64_t);
++    las_lite_tick(now,tcpu,rcpu);
++#endif
+     slow_frame_present(now, tcpu);  // (slowframe.c: the "[slow]" line of a frame over LARECOMP_SLOW_FRAME_MS)
+     uint64_t p = now - last, wt = w - last_wait, tc = tcpu - last_tcpu, rc = rcpu - last_rcpu;
+ #ifndef PACE_TEST
+--- a/Makefile
++++ b/Makefile
+@@ -271,6 +271,10 @@
+ # no path of this machine in what ships: debug info and __FILE__ name the checkout as "." (Windows: its C:/ form too)
+ PATHMAP  := -ffile-prefix-map=$(CURDIR)=. $(if $(filter windows,$(PLATFORM)),-ffile-prefix-map=$(shell cygpath -m '$(CURDIR)')=.)
+ RTFLAGS  := -O2 -g -fno-strict-aliasing -Wall -Wno-unused-function -Iruntime -Iruntime/nvn $(EXPORTFLAG) $(DEPINC) $(OSFLAGS) $(PATHMAP)
++ifeq ($(PLATFORM):$(LAS_A18_LITE),ios:1)
++RTFLAGS += -DLAS_A18_LITE=1
++RT_HDRS += runtime/nvn/a18_lite.inc
++endif
+ CXXFLAGS := -O2 -g -std=c++17 -I$(IMGUI) -I$(IMGUI)/backends -Iruntime -Iruntime/nvn $(EXPORTFLAG) $(DEPINC) $(PATHMAP) $(DYNFLAG)
+ 
+ # Windows with crash reports: CodeView debug info in a .pdb beside the exe, which CI uploads to Sentry
+--- /dev/null
++++ b/runtime/nvn/a18_lite.h
+@@ -0,0 +1,109 @@
++#ifndef LAS_LITE_H
++#define LAS_LITE_H
++#include <stdint.h>
++#include <stdbool.h>
++#include <string.h>
++#include <stddef.h>
++
++typedef struct { char id[49], route[16]; } LiteRequest;
++static void lite_space(const char **p) {
++    while (**p && strchr(" \r\n\t", **p)) ++*p;
++}
++static bool lite_token(const char **p, const char *want) {
++    lite_space(p);
++    size_t n = strlen(want);
++    if (strncmp(*p,want,n)) return false;
++    *p += n;
++    return true;
++}
++// Strict ASCII subset. Unknown modes, duplicate keys and escapes are rejected.
++static bool lite_parse(const char *p, size_t size, LiteRequest *r) {
++    static const char *keys[] = {"\"version\"","\"run_id\"","\"mode\"","\"profile\"","\"route\"","\"warmup_s\"","\"measure_s\""};
++    static const char *vals[] = {"1",NULL,"\"P0-lite\"","\"short\"",NULL,"30","90"};
++    if (!size || size>4096 || strlen(p)!=size || !lite_token(&p,"{")) return false;
++    unsigned seen=0;
++    for (int i=0;i<7;i++) {
++        if (i && !lite_token(&p,",")) return false;
++        int k=0;
++        while (k<7 && !lite_token(&p,keys[k])) ++k;
++        if (k==7 || (seen&(1u<<k)) || !lite_token(&p,":")) return false;
++        seen |= 1u<<k;
++        if (k==1) {
++            if (!lite_token(&p,"\"")) return false;
++            size_t n=strspn(p,"abcdefghijklmnopqrstuvwxyz0123456789_-");
++            if (!n || n>48 || p[n]!='"' || *p=='-' || *p=='_') return false;
++            memcpy(r->id,p,n); r->id[n]=0; p+=n+1;
++            if (!strcmp(r->id,"con") || !strcmp(r->id,"aux") || !strcmp(r->id,"prn") || !strcmp(r->id,"nul")
++                || (n==4 && (!strncmp(r->id,"com",3)||!strncmp(r->id,"lpt",3)) && strchr("123456789",r->id[3]))) return false;
++        } else if (k==4) {
++            if (lite_token(&p,"\"field01\"")) strcpy(r->route,"field01");
++            else if (lite_token(&p,"\"dungeon01\"")) strcpy(r->route,"dungeon01");
++            else return false;
++        } else if (!lite_token(&p,vals[k])) return false;
++    }
++    return lite_token(&p,"}") && (lite_space(&p),!*p);
++}
++
++typedef struct { uint32_t bins[6417], n; uint64_t max,sum; } LiteHist;
++static void lite_add(LiteHist *h,uint64_t v) {
++    unsigned i=6400;
++    if (v<64000000) i=(unsigned)(v/10000);
++    else while(i<6416 && v >= (128000000ull<<(i-6400))) ++i;
++    ++h->bins[i]; ++h->n; h->sum+=v;
++    if (h->max<v) h->max=v;
++}
++static uint64_t lite_quant(const LiteHist *h,unsigned pct) {
++    uint64_t rank=((uint64_t)h->n*pct+99)/100;
++    if (!rank) return 0;
++    for(unsigned i=0;i<6417;i++) {
++        if (rank<=h->bins[i]) return i<6400 ? i*10000ull : 64000000ull<<(i-6400);
++        rank-=h->bins[i];
++    }
++    return h->max;
++}
++enum { L_ARMED, L_WARM, L_ACTIVE, L_DONE, L_BAD };
++typedef struct { uint64_t t,game,render,g,w; bool held; } LitePoint;
++typedef struct {
++    int phase;
++    uint64_t start,held_ns,slow,g_ns,w_ns;
++    LitePoint prev;
++    LiteHist gap,game,render;
++    const char *error;
++} LiteRun;
++static void lite_fail(LiteRun *s,const char *why) {s->phase=L_BAD; s->error=why;}
++static bool lite_forced30(int target,bool field,int fixed30,int mixed) {
++    return target==fixed30 || (target==mixed && field);
++}
++static void lite_push(LiteRun *s,LitePoint x,bool ready) {
++    if (s->phase>=L_DONE) return;
++    if (!ready) {
++        if(s->phase!=L_ARMED) lite_fail(s,"scene_or_settings_changed");
++        return;
++    }
++    if (s->phase==L_ARMED) {
++        s->phase=L_WARM; s->prev=x; s->start=x.t; return;
++    }
++    if(x.t<=s->prev.t) {lite_fail(s,"clock_reset");return;}
++    if(x.t-s->prev.t>1000000000ull) {lite_fail(s,"long_gap");return;}
++    if (s->phase==L_WARM) {
++        s->prev=x;
++        if(x.t-s->start>=30000000000ull) {
++            s->phase=L_ACTIVE; s->start=x.t; s->prev=x;
++        }
++        return;
++    }
++    LitePoint a=s->prev;
++    if(x.t<=a.t || x.game<a.game || x.render<a.render || x.g<a.g || x.w<a.w) {
++        lite_fail(s,"counter_reset");return;
++    }
++    uint64_t dt=x.t-a.t;
++    lite_add(&s->gap,dt); lite_add(&s->game,x.game-a.game); lite_add(&s->render,x.render-a.render);
++    if(a.held) s->held_ns+=dt;
++    if(dt>25000000) ++s->slow;
++    s->g_ns+=x.g-a.g; s->w_ns+=x.w-a.w; s->prev=x;
++    if (x.t-s->start>=90000000000ull) {
++        if (!s->game.sum || !s->render.sum || !s->g_ns || !s->w_ns) lite_fail(s,"missing_clock_or_gpu");
++        else s->phase=L_DONE;
++    }
++}
++#endif
+--- /dev/null
++++ b/runtime/nvn/a18_lite.inc
+@@ -0,0 +1,175 @@
++// Included by metal.m only in the optional iOS diagnostics build.
++#include "a18_lite.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/stat.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/mount.h>
++#include <errno.h>
++#include <dispatch/dispatch.h>
++#include <time.h>
++extern const char *game_level_name(void);
++extern int game_in_play(void);
++extern bool world_on_screen(void);
++extern uint64_t g_gpu_total_ns, g_gpu_win_ns;
++
++static LiteRequest lite_req;
++static LiteRun lite_run;
++
++static dispatch_queue_t lite_queue;
++static int lite_root=-1,lite_dir=-1;
++static uint64_t lite_cpu0,lite_cpu1;
++static int lite_thermal0,lite_thermal1;
++static int lite_cfg[10];
++static bool lite_env_bad;
++static uint64_t lite_write_bytes,lite_write_ns,lite_writer_cpu;
++static unsigned lite_writes;
++
++static uint64_t lite_process(void) {
++    struct timespec t;
++    return clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&t)==0 ? t.tv_sec*1000000000ull+t.tv_nsec : 0;
++}
++static bool lite_json(int dir,const char *file,NSDictionary *obj) {
++    extern uint64_t plat_thread_cpu_ns(void);
++    uint64_t tc=plat_thread_cpu_ns();
++    NSData *d=[NSJSONSerialization dataWithJSONObject:obj options:0 error:NULL];
++    if (!d || d.length>1048576) return false;
++    char tmp[80];
++    snprintf(tmp,sizeof tmp,".lite-%s-%08x",file,arc4random());
++    int fd=openat(dir,tmp,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
++    if(fd<0) return false;
++    uint64_t start=plat_now_ns();
++    size_t pos=0;
++    while(pos<d.length) {
++        ssize_t n=write(fd,(const uint8_t *)d.bytes+pos,d.length-pos);
++        if(n<0 && errno==EINTR) continue;
++        if(n<=0) break;
++        pos+=(size_t)n;
++    }
++    bool ok=pos==d.length;
++    if(close(fd)) ok=false;
++    if(ok && renameat(dir,tmp,dir,file)==0) {
++        ++lite_writes; lite_write_bytes+=d.length; lite_write_ns+=plat_now_ns()-start;
++        uint64_t end=plat_thread_cpu_ns();
++        if(tc && end>=tc) lite_writer_cpu+=end-tc;
++        return true;
++    }
++    unlinkat(dir,tmp,0);
++    return false;
++}
++static void lite_status(const char *phase,const char *reason) {
++    LOG("[lite] %s %s\n",phase,reason);
++    if(lite_root>=0 && !lite_json(lite_root,"status.json",@{@"state":@(phase),@"reason":@(reason),
++        @"run_id":[NSString stringWithUTF8String:lite_req.id],@"mode":@"P0-lite"})) LOG("[lite] status write failed\n");
++}
++static NSDictionary *lite_hist(const LiteHist *h) {
++    NSMutableArray *a=[NSMutableArray array];
++    for(unsigned i=0;i<6417;i++) if(h->bins[i]) [a addObject:@[@(i),@(h->bins[i])]];
++    return @{@"n":@(h->n),@"sum":@(h->sum),@"max":@(h->max),@"bins":a,
++             @"p50_lo":@(lite_quant(h,50)),@"p95_lo":@(lite_quant(h,95)),@"p99_lo":@(lite_quant(h,99))};
++}
++static void lite_export(void) {
++    const LiteRun *s=&lite_run;
++    bool valid=s->phase==L_DONE && lite_cpu0 && lite_cpu1>lite_cpu0;
++    const char *why=s->error?s->error:valid?"ok":"process_clock";
++    NSMutableDictionary *o=[@{@"version":@2,@"state":valid?@"complete":@"invalid",@"reason":@(why),
++        @"run_id":[NSString stringWithUTF8String:lite_req.id],@"route":[NSString stringWithUTF8String:lite_req.route],@"mode":@"P0-lite",
++        @"base":@"49d97b539612baed2efafda012c37f75ae083fc6",@"os":NSProcessInfo.processInfo.operatingSystemVersionString,
++        @"fps":@(lite_cfg[4]),@"fps_target":@(lite_cfg[5]),@"effective_fps":@(lite_cfg[6]),
++        @"show_fps":@(lite_cfg[7]),@"fps_advanced":@(lite_cfg[8]),@"mirror_mode":@(lite_cfg[9]),
++        @"env_override":@(lite_env_bad)} mutableCopy];
++    if(valid) [o addEntriesFromDictionary:@{
++        @"pre_export_write_bytes":@(lite_write_bytes),@"pre_export_write_ns":@(lite_write_ns),
++        @"pre_export_serialization_io_cpu_ns":@(lite_writer_cpu),@"pre_export_writes":@(lite_writes),
++        @"resolution":@"50%",@"aa":@"off",@"dynamic":@NO,@"interp":@NO,
++        @"duration_ns":@(s->prev.t-s->start),@"process_cpu_ns":@(lite_cpu1-lite_cpu0),
++        @"pace_gap_ns":lite_hist(&s->gap),@"game_cpu_ns":lite_hist(&s->game),@"render_cpu_ns":lite_hist(&s->render),
++        @"held30_ns":@(s->held_ns),@"gap_over25ms":@(s->slow),@"G_ns":@(s->g_ns),@"W_ns":@(s->w_ns),
++        @"thermal_start":@(lite_thermal0),@"thermal_end":@(lite_thermal1),
++        @"aspect":@(lite_cfg[0]),@"upscaler":@(lite_cfg[1]),@"ao":@(lite_cfg[2]),@"shadow":@(lite_cfg[3])}];
++    if(lite_json(lite_dir,"summary.json",o)) lite_status(valid?"complete":"invalid",why);
++    else lite_status("invalid","export_failed");
++    close(lite_dir); close(lite_root);
++}
++static void lite_boot(void) {
++    NSURL *docs=[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
++    if(!docs) {lite_status("rejected","documents");return;}
++    int root=open(docs.fileSystemRepresentation,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
++    if(root<0) {lite_status("rejected","documents");return;}
++    mkdirat(root,"Diagnostics",0700);
++    lite_root=openat(root,"Diagnostics",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
++    close(root);
++    NSURL *base=[docs URLByAppendingPathComponent:@"Diagnostics" isDirectory:YES];
++    if(lite_root<0 || ![base setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:NULL]) {
++        LOG("[lite] rejected: directory/backup\n");return;
++    }
++    int fd=openat(lite_root,"request.json",O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
++    if(fd<0) {if(errno==ENOENT) lite_status("idle","no_request"); else lite_status("rejected","open"); return;}
++    char buf[4097]={0}; struct stat st;
++    bool ok=!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size>0 && st.st_size<=4096
++        && read(fd,buf,sizeof buf)==st.st_size && lite_parse(buf,(size_t)st.st_size,&lite_req);
++    close(fd);
++    if(!ok) {lite_status("rejected","invalid_request_or_unsupported_mode");return;}
++    id excluded=nil;
++    if(![base getResourceValue:&excluded forKey:NSURLIsExcludedFromBackupKey error:NULL] ||
++       ![excluded isEqual:@YES]) {lite_status("rejected","backup");return;}
++    struct statfs space;
++    if(fstatfs(lite_root,&space) || (uint64_t)space.f_bavail*space.f_bsize<80ull*1024*1024) {
++        lite_status("rejected","space");return;
++    }
++    if(mkdirat(lite_root,lite_req.id,0700)) {lite_status("rejected","duplicate_or_create_error");return;}
++    lite_dir=openat(lite_root,lite_req.id,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
++    if(lite_dir<0 || !lite_json(lite_dir,"summary.json",@{@"state":@"incomplete",@"run_id":[NSString stringWithUTF8String:lite_req.id]})) {
++        lite_status("rejected","init_write");return;
++    }
++    lite_queue=dispatch_queue_create("las.lite",dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_UTILITY,0));
++    lite_status("armed","waiting_for_playable_route");
++    static const char *const vars[]={"INTERP","LOG_LATENCY","SCALE","RENDER_THREAD","PRESENT_DEADLINE",
++        "PACE","LOG_PACE","SIM_SLOW_FRAME_MS","SLOW_FRAME_UNTIL","MENU_AT","SHOTS","ASYNC_SHOTS",
++        "CHUNK_PASSES","GPU_OVERLAP","DYNRES_COUNT_PRESENT","SHADOW_SCALE","WEATHER_TIME","SNOW_TIME",NULL};
++    for(int i=0;vars[i];++i) {
++        char key[96];
++        snprintf(key,sizeof key,"LARECOMP_%s",vars[i]);
++        if(getenv(key)) {lite_env_bad=true; LOG("[lite] override %s\n",key);}
++    }
++    atomic_store(&lite_enabled,true);
++}
++void las_lite_tick(uint64_t now,uint64_t game,uint64_t render) {
++    if(!atomic_load_explicit(&lite_enabled,memory_order_acquire)) return;
++    LiteRun *s=&lite_run;
++    int before=s->phase;
++    bool playable=!ui_in_background() && !menu_is_open() && game_in_play() && world_on_screen()
++        && !strcmp(game_level_name(),!strcmp(lite_req.route,"field01")?"Field":"Lv05CatfishsMaw");
++    if(before==L_ARMED) {
++        if(!playable && !atomic_load(&lite_interrupted)) { atomic_store(&lite_seen_commit,false); return; }
++        if(!atomic_load(&lite_seen_commit) && !atomic_load(&lite_interrupted)) return;
++    }
++    int cfg[]={g_settings.aspect,g_settings.upscaler,g_settings.ao_quality,g_settings.shadow_quality,
++        g_settings.fps,g_settings.fps_target,settings_fps_target(),g_settings.show_fps,
++        g_settings.fps_advanced,g_settings.mirror_mode};
++    if(before==L_ARMED) {
++        memcpy(lite_cfg,cfg,sizeof cfg);
++
++    }
++    if(atomic_load(&lite_interrupted)) lite_fail(s,"background");
++    else if(lite_forced30(cfg[6],!strcmp(lite_req.route,"field01"),FPS_TARGET_30,FPS_TARGET_MIXED))
++        lite_fail(s,"fixed_30fps");
++    else if(cfg[7]!=FPS_OFF || cfg[8] || cfg[9]) lite_fail(s,"hud_or_mirror_enabled");
++    else if(g_settings.dyn_res || g_settings.res_mode!=RES_Q50 || g_settings.antialias!=AA_OFF ||
++        g_settings.frame_interp || lite_env_bad ||
++        memcmp(lite_cfg,cfg,sizeof cfg)) lite_fail(s,"requires_fixed50_noAA_noInterp_noLatency_stable_settings");
++    else lite_push(s,(LitePoint){now,game,render,__atomic_load_n(&g_gpu_total_ns,__ATOMIC_RELAXED),
++        __atomic_load_n(&g_gpu_win_ns,__ATOMIC_RELAXED),pace_held_30()},playable);
++    if(s->phase!=L_BAD && atomic_load(&lite_interrupted)) lite_fail(s,"background");
++    if(before==s->phase) return;
++    if(s->phase==L_ACTIVE) {lite_cpu0=lite_process();lite_thermal0=atomic_load(&lite_heat);}
++    if(s->phase>=L_DONE) {
++        lite_cpu1=lite_process();lite_thermal1=atomic_load(&lite_heat);
++        atomic_store(&lite_enabled,false);
++        dispatch_async(lite_queue,^{ @autoreleasepool {lite_export();} });
++    } else {
++        int phase=s->phase;
++        dispatch_async(lite_queue,^{ @autoreleasepool {lite_status(phase==L_WARM?"warmup":"active","ok");} });
++    }
++}
