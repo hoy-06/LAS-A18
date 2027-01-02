@@ -1,0 +1,70 @@
+name: P0-lite R2 iOS
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/p0-lite-r2.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: peiikai/LASRecomp
+          ref: 49d97b539612baed2efafda012c37f75ae083fc6
+          path: src
+          persist-credentials: false
+      - name: Check patch and prepare build
+        run: |
+          set -eo pipefail
+          mkdir out
+          echo 'd30493de101a9b2333e5fb7bac87316254314cd579a029601d34de4f711c2e7e  p0-lite-r2.patch' | shasum -a 256 -c -
+          cd src
+          test "$(git rev-parse HEAD)" = 49d97b539612baed2efafda012c37f75ae083fc6
+          git apply --check ../p0-lite-r2.patch
+          git apply ../p0-lite-r2.patch
+          shasum -a 256 Makefile runtime/nvn/{metal.m,pace.c,a18_lite.h,a18_lite.inc} > ../out/sources.txt
+          xcodebuild -version
+          echo "SDK=$(xcrun --sdk iphoneos --show-sdk-version)" >> "$GITHUB_ENV"
+          for t in cmake ninja; do command -v "$t" || brew install "$t"; done
+      - uses: actions/cache@v4
+        with:
+          path: src/build/deps-ios
+          key: lite-r2-${{ runner.arch }}-${{ env.SDK }}-${{ hashFiles('src/tools/build_deps_ios.sh','src/tools/patches/*.patch') }}
+      - name: Build dependencies
+        working-directory: src
+        run: |
+          set -eo pipefail
+          make deps-ios 2>&1 | tee ../out/deps.log
+      - name: Build and verify runtime
+        working-directory: src
+        run: |
+          set -eo pipefail
+          make -j"$(sysctl -n hw.ncpu)" LAS_A18_LITE=1 ios-skeleton 2>&1 | tee ../out/build.log
+          grep -F 'runtime/nvn/metal.m' ../out/build.log | grep -F -- '-DLAS_A18_LITE=1' | grep -F -- '-fobjc-arc'
+          grep -F 'runtime/nvn/pace.c' ../out/build.log | grep -F -- '-DLAS_A18_LITE=1'
+          A='build/ios-skeleton/LAS Recomp.app'
+          B="$A/lasrecomp"
+          test ! -e "$A/Frameworks/LASGame.framework/LASGame"
+          nm "$B" > ../symbols.txt
+          if grep ' _f_70' ../symbols.txt; then exit 1; fi
+          lipo -verify_arch arm64 "$B"
+          grep -aFq 'waiting_for_playable_route' "$B"
+          codesign -d --entitlements :- "$B" > ../out/ios-entitlements.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' ../out/ios-entitlements.plist)" = true
+          otool -L "$B" > ../out/linked-libraries.txt
+          cp "$B" ../out/lasrecomp
+          cd ../out
+          shasum -a 256 lasrecomp *.txt *.plist *.log > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P0-lite-R2
+          path: out/
+          retention-days: 3
