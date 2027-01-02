@@ -54,8 +54,9 @@ jobs:
           test ! -e "$A/Frameworks/LASGame.framework/LASGame"
           nm "$B" > ../symbols.txt
           if grep ' _f_70' ../symbols.txt; then exit 1; fi
-          lipo -verify_arch arm64 "$B"
-          grep -aFq 'waiting_for_playable_route' "$B"
+          lipo -archs "$B" | tee ../out/arch.txt
+          grep -w arm64 ../out/arch.txt
+          python3 -c "import sys; assert b'waiting_for_playable_route' in open(sys.argv[1],'rb').read()" "$B"
           codesign -d --entitlements :- "$B" > ../out/ios-entitlements.plist
           test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' ../out/ios-entitlements.plist)" = true
           otool -L "$B" > ../out/linked-libraries.txt
